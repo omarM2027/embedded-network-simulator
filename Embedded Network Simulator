@@ -1,0 +1,318 @@
+// Embedded Network Simulator (single-file, C++17)
+// Features:
+// - Routers + directed links (latency ms, loss prob, corruption prob)
+// - Dijkstra routing on link latency
+// - Discrete-event simulation (priority queue of time-ordered events)
+// - Packets with TTL + simple checksum (header+payload XOR)
+// - Random loss & corruption injection on links
+// - Stop-and-wait ARQ with limited retries (sender side)
+// - Example topology + run demonstrating delivery stats
+//
+// Build: g++ -std=c++17 -O2 main.cpp -o netsim
+// Run:   ./netsim
+
+#include <bits/stdc++.h>
+using namespace std;
+
+using RouterId = int;
+using TimeMs   = uint64_t;
+
+// --------------------------- Utilities ---------------------------
+static uint32_t simple_checksum(const vector<uint8_t>& bytes) {
+    uint32_t c = 0;
+    for (uint8_t b : bytes) c ^= b;
+    // Mix a little to avoid too many zeroes for empty payloads
+    c ^= (c << 13) ^ (c >> 7) ^ (c << 3);
+    return c;
+}
+
+static std::mt19937_64& rng() {
+    static thread_local std::mt19937_64 gen(std::random_device{}());
+    return gen;
+}
+
+static bool prob_event(double p) {
+    if (p <= 0) return false;
+    if (p >= 1) return true;
+    std::bernoulli_distribution d(p);
+    return d(rng());
+}
+
+static int rand_bit_index() {
+    std::uniform_int_distribution<int> d(0, 31);
+    return d(rng());
+}
+
+// --------------------------- Packet ---------------------------
+struct Packet {
+    uint64_t id;
+    RouterId src;
+    RouterId dst;
+    uint8_t  ttl;
+    vector<uint8_t> payload;  // arbitrary data
+    uint32_t checksum;
+
+    Packet(uint64_t id_, RouterId s, RouterId d, uint8_t ttl_, string data)
+    : id(id_), src(s), dst(d), ttl(ttl_) {
+        payload.assign(data.begin(), data.end());
+        checksum = compute_checksum();
+    }
+
+    uint32_t compute_checksum() const {
+        vector<uint8_t> hdr;
+        // very small header: id (8), src(4), dst(4), ttl(1)
+        for (int i = 0; i < 8; ++i) hdr.push_back((id >> (i*8)) & 0xFF);
+        for (int i = 0; i < 4; ++i) hdr.push_back((src >> (i*8)) & 0xFF);
+        for (int i = 0; i < 4; ++i) hdr.push_back((dst >> (i*8)) & 0xFF);
+        hdr.push_back(ttl);
+        vector<uint8_t> all = hdr;
+        all.insert(all.end(), payload.begin(), payload.end());
+        return simple_checksum(all);
+    }
+
+    bool valid() const { return checksum == compute_checksum(); }
+};
+
+// --------------------------- Link ---------------------------
+struct Link {
+    RouterId to;
+    double   loss_prob;      // [0,1]
+    double   corrupt_prob;   // [0,1]
+    uint32_t latency_ms;
+
+    Link(RouterId to_, uint32_t latency, double loss, double corrupt)
+    : to(to_), loss_prob(loss), corrupt_prob(corrupt), latency_ms(latency) {}
+};
+
+// --------------------------- Router ---------------------------
+struct Router {
+    RouterId id;
+    vector<Link> nbrs;              // outgoing links
+    // destination -> next hop
+    unordered_map<RouterId, RouterId> next_hop;
+};
+
+// --------------------------- Events ---------------------------
+enum class EventType { ARRIVE, TIMER };
+
+struct Event {
+    TimeMs t;
+    EventType type;
+    RouterId at;         // for ARRIVE: router receiving
+    Packet   pkt;        // the packet involved
+    // For timers, we can encode purpose via pkt.id/src/dst if needed.
+
+    bool operator<(const Event& other) const {
+        // min-heap behavior using reverse comparison
+        return t > other.t;
+    }
+};
+
+// --------------------------- Network ---------------------------
+class Network {
+public:
+    void add_router(RouterId id) {
+        if (!routers.count(id)) routers[id] = Router{ id, {}, {} };
+    }
+
+    void add_link(RouterId u, RouterId v, uint32_t latency_ms, double loss_prob, double corrupt_prob) {
+        add_router(u); add_router(v);
+        routers[u].nbrs.emplace_back(v, latency_ms, loss_prob, corrupt_prob);
+    }
+
+    // Compute next_hop for each router using Dijkstra on latency
+    void compute_routing() {
+        for (auto& [srcId, r] : routers) {
+            // Dijkstra
+            unordered_map<RouterId, uint64_t> dist;
+            unordered_map<RouterId, RouterId> prev;
+            for (auto& kv : routers) dist[kv.first] = numeric_limits<uint64_t>::max();
+            dist[srcId] = 0;
+            using P = pair<uint64_t, RouterId>;
+            priority_queue<P, vector<P>, greater<P>> pq;
+            pq.emplace(0, srcId);
+
+            while (!pq.empty()) {
+                auto [d, u] = pq.top(); pq.pop();
+                if (d != dist[u]) continue;
+                for (const auto& e : routers[u].nbrs) {
+                    uint64_t nd = d + e.latency_ms;
+                    if (nd < dist[e.to]) {
+                        dist[e.to] = nd;
+                        prev[e.to] = u;
+                        pq.emplace(nd, e.to);
+                    }
+                }
+            }
+            // Build next_hop: for each destination, step from dest back to src
+            r.next_hop.clear();
+            for (auto& kv : routers) {
+                RouterId dst = kv.first;
+                if (dst == srcId) continue;
+                if (!prev.count(dst)) continue; // unreachable
+                RouterId u = dst, p;
+                while (prev.count(u) && prev[u] != srcId) u = prev[u];
+                if (prev.count(u) == 0 && u != dst) continue;
+                // If direct neighbor or single step away:
+                if (prev.count(dst)==0 && srcId!=dst) continue; // no path
+                RouterId hop = (u == dst ? dst : u);
+                r.next_hop[dst] = hop;
+            }
+        }
+    }
+
+    // Send one packet through the simulated network (discrete event).
+    // Returns <delivered, end_time_ms, corrupted_at_dest, hops_taken>
+    tuple<bool, TimeMs, bool, int> send_one(Packet pkt, TimeMs start_time_ms = 0) {
+        // event loop: ARRIVE at source means router "receives" and forwards
+        priority_queue<Event> q;
+        q.push(Event{ start_time_ms, EventType::ARRIVE, pkt.src, pkt });
+
+        int hops = 0;
+        while (!q.empty()) {
+            Event ev = q.top(); q.pop();
+
+            if (ev.type == EventType::ARRIVE) {
+                // Drop if TTL expired
+                if (ev.pkt.ttl == 0) {
+                    return { false, ev.t, false, hops };
+                }
+                // Destination?
+                if (ev.at == ev.pkt.dst) {
+                    bool ok = ev.pkt.valid();
+                    return { ok, ev.t, !ok, hops };
+                }
+                // Route lookup
+                auto itR = routers.find(ev.at);
+                if (itR == routers.end()) {
+                    return { false, ev.t, false, hops };
+                }
+                Router& r = itR->second;
+                auto itN = r.next_hop.find(ev.pkt.dst);
+                if (itN == r.next_hop.end()) {
+                    return { false, ev.t, false, hops };
+                }
+                RouterId nh = itN->second;
+
+                // Find link to next hop
+                const Link* chosen = nullptr;
+                for (const auto& e : r.nbrs) if (e.to == nh) { chosen = &e; break; }
+                if (!chosen) return { false, ev.t, false, hops };
+
+                // Simulate loss
+                if (prob_event(chosen->loss_prob)) {
+                    // packet lost on the wire: no further events
+                    return { false, ev.t + chosen->latency_ms, false, hops };
+                }
+
+                // Transit delay
+                Packet out = ev.pkt;
+                out.ttl -= 1;
+
+                // Simulate corruption (flip a random bit in checksum field)
+                if (prob_event(chosen->corrupt_prob)) {
+                    int bit = rand_bit_index();
+                    out.checksum ^= (1u << bit);
+                }
+
+                hops++;
+                q.push(Event{ ev.t + chosen->latency_ms, EventType::ARRIVE, nh, out });
+            }
+        }
+        return { false, start_time_ms, false, hops };
+    }
+
+    // Stop-and-wait ARQ: try to deliver with N retries, return success + stats.
+    struct DeliveryStats {
+        bool delivered = false;
+        bool corrupted_at_dest = false;
+        int attempts = 0;
+        int hops = 0;
+        TimeMs end_time_ms = 0;
+    };
+
+    DeliveryStats send_with_retries(Packet base, int max_retries, TimeMs start_time_ms = 0) {
+        DeliveryStats st;
+        for (int attempt = 1; attempt <= max_retries; ++attempt) {
+            Packet p = base; // re-create packet (fresh checksum)
+            auto [ok, end_t, corrupted, hops] = send_one(p, start_time_ms);
+            st.attempts = attempt;
+            st.hops += hops;
+            st.end_time_ms = end_t;
+            if (ok) { st.delivered = true; return st; }
+            if (corrupted) { st.corrupted_at_dest = true; }
+            // Backoff before retry
+            start_time_ms = end_t + 5; // simple 5ms wait
+        }
+        return st;
+    }
+
+    // Pretty-print routing tables (for debugging)
+    void dump_routes() const {
+        cout << "=== Routing Tables ===\n";
+        for (auto& [id, r] : routers) {
+            cout << "Router " << id << " next-hops:\n";
+            for (auto& [dst, hop] : r.next_hop) {
+                cout << "  dst " << dst << " -> " << hop << "\n";
+            }
+        }
+    }
+
+private:
+    unordered_map<RouterId, Router> routers;
+};
+
+// --------------------------- Demo ---------------------------
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+
+    Network net;
+
+    // Topology (directed edges):
+    // 0 --5ms--> 1 --6ms--> 3
+    // 0 --7ms--> 2 --4ms--> 3
+    // Extra cross-links to make alternate paths + introduce loss/corruption
+    net.add_link(0, 1, 5,  0.02, 0.01);
+    net.add_link(1, 3, 6,  0.03, 0.01);
+    net.add_link(0, 2, 7,  0.01, 0.02);
+    net.add_link(2, 3, 4,  0.02, 0.02);
+    net.add_link(1, 2, 3,  0.01, 0.01);
+    net.add_link(2, 1, 3,  0.01, 0.01);
+
+    // Build routing tables
+    net.compute_routing();
+    net.dump_routes();
+
+    // Send N packets from 0 -> 3 with TTL 8, up to 3 retries each
+    const int N = 20;
+    int delivered = 0, corrupted = 0, total_attempts = 0, total_hops = 0;
+    TimeMs last_time = 0;
+
+    for (int i = 0; i < N; ++i) {
+        Packet p(/*id*/i+1, /*src*/0, /*dst*/3, /*ttl*/8, /*payload*/"hello");
+        auto stats = net.send_with_retries(p, /*max_retries*/3);
+        delivered += stats.delivered ? 1 : 0;
+        corrupted += stats.corrupted_at_dest ? 1 : 0;
+        total_attempts += stats.attempts;
+        total_hops += stats.hops;
+        last_time = max(last_time, stats.end_time_ms); 
+
+        cout << "Packet " << p.id << " -> delivered=" << (stats.delivered?"yes":"no")
+             << ", attempts=" << stats.attempts
+             << ", hops=" << stats.hops
+             << ", end_time_ms=" << stats.end_time_ms << "\n";
+    }
+
+    cout << "\n=== Summary ===\n";
+    cout << "Sent: " << N
+         << ", Delivered: " << delivered
+         << ", Corrupted-at-dest: " << corrupted
+         << ", Total attempts: " << total_attempts
+         << ", Avg attempts: " << fixed << setprecision(2) << (double)total_attempts/N
+         << ", Avg hops/packet: " << fixed << setprecision(2) << (double)total_hops/N
+         << ", Sim end time (ms): " << last_time
+         << "\n";
+
+    return 0;
+}
